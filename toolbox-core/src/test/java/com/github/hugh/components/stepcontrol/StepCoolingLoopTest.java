@@ -2,6 +2,7 @@ package com.github.hugh.components.stepcontrol;
 
 import com.github.hugh.components.stepcontrol.domain.StepConfig;
 import com.github.hugh.components.stepcontrol.domain.StepResult;
+import com.github.hugh.components.stepcontrol.domain.StepState;
 import com.github.hugh.components.stepcontrol.enums.ActionDirection;
 import com.github.hugh.components.stepcontrol.enums.StepReason;
 import org.junit.jupiter.api.DisplayName;
@@ -9,7 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Random;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
 class StepCoolingLoopTest {
 
@@ -340,5 +341,220 @@ class StepCoolingLoopTest {
         assertTrue(Math.abs(currentTemp - targetSP) <= config.getDeadBand() + 0.3,
                 String.format("系统未能恢复平衡！最终温度: %.2f ℃, 偏离目标过多", currentTemp));
         assertTrue(inDeadBandCount >= 4, "系统在死区内平衡的周期过少，说明抗扰性不足！");
+    }
+
+
+    @Test
+    @DisplayName("开关量闭环控制: 加热器启停滞回控制 (仅输出 true/false)")
+    void testHeaterOnOffSwitchControl_ReverseAction() {
+        // =========================================================================
+        // 1. 物理环境与加热器参数配置:
+        // 目标温度 SP = 24.0 ℃，滞回死区 ±1.0 ℃ -> 控制区间 [23.0 ℃, 25.0 ℃]
+        // - 低于 23.0 ℃: 输出 true  (开启加热器)
+        // - 高于 25.0 ℃: 输出 false (关闭加热器)
+        // - 区间内 [23.0, 25.0]: 保持当前开关状态 (防继电器频繁抖动)
+        // =========================================================================
+        final double targetSP = 24.0;
+        final double deadBand = 1.0;        // 滞回半宽 (±1.0 ℃)
+        final double kp = 10.0;             // 关键约束: kp >= 1.0 / deadBand，确保越过死区后单步必达极限
+        final double maxStep = 1.0;         // 单次最大步进 1.0，实现 0.0 <-> 1.0 瞬间切换
+        final double outputMin = 0.0;       // 0.0 -> false (关闭加热)
+        final double outputMax = 1.0;       // 1.0 -> true  (开启加热)
+        final long cooldownMs = 1000L;      // 最小切换保护间隔 1 秒
+
+        StepConfig config = new StepConfig(
+                targetSP,
+                deadBand,
+                kp,
+                maxStep,
+                outputMin,
+                outputMax,
+                cooldownMs,
+                0.0,
+                ActionDirection.REVERSE     // 反作用: 温度越低越需要开启加热
+        );
+
+        // 初始状态: 加热器关闭 (0.0 -> false)，初始室温较冷 (20.0 ℃)
+        StepControlLoop loop = new StepControlLoop(config, 0.0);
+        double currentTemp = 20.0;
+        final double ambientTemp = 15.0;    // 外部寒冷环境底温 15.0 ℃
+
+        System.out.println("\n=========================================================================================================");
+        System.out.printf("   [IoT 开关温控] 加热器启停滞回仿真 | 目标: %.1f ℃ | 滞回区间: [%.1f ℃, %.1f ℃] | 环境底温: %.1f ℃\n",
+                targetSP, targetSP - deadBand, targetSP + deadBand, ambientTemp);
+        System.out.println("=========================================================================================================");
+        System.out.printf("%-4s | %-7s | %-12s | %-8s | %-11s | %-12s | %-20s\n",
+                "轮次", "仿真时间", "当前温度(PV)", "目标(SP)", "控制误差(e)", "加热器开关", "决策原因 / 状态");
+        System.out.println("---------------------------------------------------------------------------------------------------------");
+
+        long simulatedTime = 10000L;
+        int maxRounds = 10;
+        boolean everTurnedOn = false;
+        boolean everTurnedOffAfterOn = false;
+        int deadBandHoldCount = 0;
+
+        for (int round = 1; round <= maxRounds; round++) {
+            // 控制器计算
+            StepResult result = loop.compute(currentTemp, simulatedTime);
+
+            // 校验底层输出严格为 0.0 或 1.0，绝不会出现小数中间态
+            double rawOutput = loop.getCurrentOutput();
+            assertTrue(Double.compare(rawOutput, 0.0) == 0 || Double.compare(rawOutput, 1.0) == 0,
+                    "开关控制模式下输出只能为 0.0 或 1.0，实际输出: " + rawOutput);
+
+            // 映射为纯布尔开关量: true=开启加热, false=关闭加热
+            boolean heaterOn = rawOutput >= 0.5;
+
+            if (heaterOn) {
+                everTurnedOn = true;
+            } else if (everTurnedOn) {
+                everTurnedOffAfterOn = true;
+            }
+            if (result.getReason() == StepReason.WITHIN_DEAD_BAND) {
+                deadBandHoldCount++;
+            }
+
+            String timeStr = String.format("+%02ds", (round - 1) * 2);
+            double error = config.getSetPoint() - currentTemp;
+            String stateDesc = switch (result.getReason()) {
+                case ADJUSTED_OK -> heaterOn ? "[动作] 低于下限 -> 开启加热(true)" : "[动作] 高于上限 -> 关闭加热(false)";
+                case WITHIN_DEAD_BAND -> "[保持] 处于滞回区间，维持当前开关状态";
+                case OUTPUT_SATURATED -> "[保持] 已处于目标开关状态(饱和维持)";
+                case COOLDOWN_ACTIVE -> "[拦截] 处于最小启停保护冷却期";
+            };
+
+            System.out.printf("#%-5d | %-7s | %8.2f ℃   | %6.1f ℃ | %+10.2f | %-12s | %s\n",
+                    round, timeStr, currentTemp, config.getSetPoint(),
+                    error, heaterOn, stateDesc);
+
+            // 模拟一阶热惯性物理环境演化 (供下一轮检测):
+            // 加热开启时提供 +2.2 ℃/周期 制热功率；同时存在环境散热损失 0.10 * (当前室温 - 环境底温)
+            double heatPower = heaterOn ? 2.2 : 0.0;
+            double heatLoss = 0.10 * (currentTemp - ambientTemp);
+            currentTemp = currentTemp + heatPower - heatLoss;
+
+            simulatedTime += 2000L;
+        }
+        System.out.println("=========================================================================================================\n");
+
+        // =========================================================================
+        // 2. 开关行为断言验证:
+        // =========================================================================
+        assertTrue(everTurnedOn, "低温时加热器必须触发开启 (true)！");
+        assertTrue(everTurnedOffAfterOn, "升温超过上限后加热器必须触发关闭 (false)！");
+        assertTrue(deadBandHoldCount >= 3, "未体现滞回死区保持特性，开关可能过于频繁！");
+    }
+
+    @Test
+    @DisplayName("【生产接入·开关温控】37.0℃ ± 0.2℃ 恒温加热器滞回控制 (3参免传基准，仅输出 true/false)")
+    void testProductionApi_ThermostatSwitch37Degrees() {
+        // 0. 准备设备标识并清理状态池（保证单测独立性）
+        final String deviceId = "incubator_heater_37c";
+        StepControlLoop.evictState(deviceId);
+
+        // 1. 物理环境特征 (如恒温培养箱/保温箱)
+        final double ambientBaseTemp = 25.0; // 环境室温 25.0 ℃
+        final double targetSP = 37.0;        // 目标恒温 37.0 ℃
+        final double deadBand = 0.2;         // 滞回容差 ±0.2 ℃ (稳定区间: 36.8 ℃ ~ 37.2 ℃)
+
+        // 2. 开关量配置:
+        // - outputMin = 0.0 (false: 关闭加热), outputMax = 1.0 (true: 开启加热)
+        // - maxStep = 1.0: 允许单次直接在 0.0 <-> 1.0 间切换
+        // - gain = 10.0 (>= 1.0 / 0.2): 保证只要越过 ±0.2℃ 死区，步进必定满幅切换，不产生小数开度
+        // - cooldownMs = 0L: 单测连续循环置 0，最后再验证真实时钟冷却节流
+        StepConfig config = new StepConfig(
+                targetSP,
+                deadBand,
+                10.0,
+                1.0,
+                0.0,
+                1.0,
+                0L,
+                0.0,
+                ActionDirection.REVERSE // 反作用: 低于 36.8℃ 开启(true)，高于 37.2℃ 关闭(false)
+        );
+
+        System.out.println("\n=========================================================================================================");
+        System.out.printf("   [生产方法开关温控] 设备ID: %s | 目标: %.1f ℃ | 滞回区间: [%.1f ℃, %.1f ℃]\n",
+                deviceId, config.getSetPoint(), targetSP - deadBand, targetSP + deadBand);
+        System.out.println("=========================================================================================================");
+        System.out.printf("%-4s | %-10s | %-8s | %-12s | %-10s | %-28s\n",
+                "轮次", "当前温度(PV)", "目标(SP)", "开关输出", "步进(Δ)", "决策动作 / 状态");
+        System.out.println("---------------------------------------------------------------------------------------------------------");
+
+        // 初始状态: 箱内温度 35.8 ℃（低于下限 36.8 ℃），加热器物理开关初始为关闭 (false)
+        double currentTemp = 35.80;
+        boolean simulatedHeaterOn = false;
+
+        boolean everTurnedOn = false;
+        boolean everTurnedOffAfterOn = false;
+        int deadBandHoldCount = 0;
+        int maxRounds = 10;
+
+        for (int round = 1; round <= maxRounds; round++) {
+            // 从第 2 轮开始，先根据上一轮的执行器开关状态推进物理温度变化
+            if (round > 1) {
+                double heatPower = simulatedHeaterOn ? 0.55 : 0.0;
+                double heatLoss = 0.02 * (currentTemp - ambientBaseTemp);
+                currentTemp = currentTemp + heatPower - heatLoss;
+            }
+
+            // =====================================================================
+            // 生产环境唯一调用的三参数方法（使用系统真实时间，状态由底层自动托管）
+            // =====================================================================
+            StepResult result = StepControlLoop.compute(deviceId, currentTemp, config);
+
+            // 校验底层状态上下文已自动初始化，且输出严格只能是 0.0 或 1.0
+            StepState monitorState = StepControlLoop.getInternalStateForMonitor(deviceId);
+            assertNotNull(monitorState, "首次调用后，底层必须已自动初始化该设备的状态上下文");
+            double rawOutput = monitorState.getCurrentOutput();
+            assertTrue(Double.compare(rawOutput, 0.0) == 0 || Double.compare(rawOutput, 1.0) == 0,
+                    "开关模式下输出只能为 0.0 或 1.0，实际输出: " + rawOutput);
+
+            // 业务执行动作: 仅当底层判定需要切换动作时，更新硬件继电器开关 (true/false)
+            if (result.isNeedAction()) {
+                simulatedHeaterOn = result.getNewOutput() >= 0.5;
+            }
+
+            if (simulatedHeaterOn) {
+                everTurnedOn = true;
+            } else if (everTurnedOn) {
+                everTurnedOffAfterOn = true;
+            }
+            if (result.getReason() == StepReason.WITHIN_DEAD_BAND) {
+                deadBandHoldCount++;
+            }
+
+            String actionDesc;
+            if (result.getReason() == StepReason.ADJUSTED_OK) {
+                actionDesc = simulatedHeaterOn
+                        ? "[下发动作] 低于 36.8℃ -> 输出 true (开启加热)"
+                        : "[下发动作] 高于 37.2℃ -> 输出 false (关闭加热)";
+            } else if (result.getReason() == StepReason.WITHIN_DEAD_BAND) {
+                actionDesc = "[滞回保持] 位于 [36.8, 37.2] 区间，维持当前开关";
+            } else if (result.getReason() == StepReason.OUTPUT_SATURATED) {
+                actionDesc = "[状态维持] 已处于目标极限开关状态，无需重复下发";
+            } else {
+                actionDesc = "[拦截/其他] " + result.getReason();
+            }
+
+            System.out.printf("#%-5d | %8.2f ℃ | %6.1f ℃ | %-12s | %+8.1f   | %s\n",
+                    round, currentTemp, config.getSetPoint(),
+                    simulatedHeaterOn, result.getDelta(), actionDesc);
+        }
+        System.out.println("=========================================================================================================\n");
+
+        // 1. 开关逻辑与滞回稳定性断言
+        assertTrue(everTurnedOn, "低温启动时必须输出 true 开启加热！");
+        assertTrue(everTurnedOffAfterOn, "温度超过 37.2℃ 上限后必须输出 false 关闭加热！");
+        assertTrue(deadBandHoldCount >= 3, "未在 [36.8, 37.2] 滞回区间内保持状态，可能导致继电器频繁抖动！");
+        assertTrue(Math.abs(currentTemp - targetSP) <= deadBand,
+                String.format("最终温度 %.2f ℃ 未控制在 %.1f ± %.1f ℃ 范围内！", currentTemp, targetSP, deadBand));
+
+        // 2. 验证真实系统时钟下的冷却防抖（Cooldown）保护（防止继电器短时间频繁通断）
+        config.setCooldownMs(5000L);
+        StepResult throttledResult = StepControlLoop.compute(deviceId, 35.0, config);
+        assertEquals(StepReason.COOLDOWN_ACTIVE, throttledResult.getReason(),
+                "开启 Cooldown 后，短时间内的重复开关指令必须被节流拦截！");
     }
 }
