@@ -223,8 +223,8 @@ public class PidControlLoop {
     /**
      * 极简静态计算入口（免传初始输出，自动使用系统当前时间）。
      *
-     * <p>首次接入设备时，冷启动输出基准优先级为：{@link StepConfig#getColdStartOutput()}，
-     * 若未配置则默认取 {@link StepConfig#getOutputMin()}。</p>
+     * <p>首次接入设备时，冷启动输出基准优先级为：{@link StepConfig} 的 {@code coldStartOutput}
+     * （{@code getColdStartOutput()}），若未配置则默认取 {@code outputMin}（{@code getOutputMin()}）。</p>
      *
      * @param deviceId  设备唯一标识（用于状态隔离与历史样本记忆），不可为 {@code null}
      * @param currentPV 当前传感器测量到的过程变量值（Process Variable）
